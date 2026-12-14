@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#ffffff">
+<title>やることリスト きろく</title>
+<!--
+  やることリスト(ラズパイ版)の 分析ページ
+  ・data.enc.json(暗号化された 記録)を 読みこみ、パスワードで スマホの 中で とく
+    (AES-256-GCM / PBKDF2-SHA256。GitHub にも ほかの人にも 中身は 読めない)
+  ・外部の ライブラリは 使わない(この 1ファイルだけで 動く)
+-->
+<style>
+  /* ---- 色(役わりごと)。グラフの 色は 検証ずみの パレットから ---- */
+  :root {
+    color-scheme: light;
+    --surface-0: #f4f5f7;       /* ページの 背景 */
+    --surface-1: #ffffff;       /* カード・グラフの 背景 */
+    --text-primary: #191919;
+    --text-secondary: #666666;
+    --grid: #e6e6e6;
+    --series-morning: #f47230;  /* 朝(slot 2 orange) */
+    --series-evening: #257de0;  /* 夜(slot 1 blue) */
+    --good: #0a7d32;
+    --bad: #c62828;
+    --chip: #eceff3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface-0: #101010;
+      --surface-1: #191919;
+      --text-primary: #efefef;
+      --text-secondary: #9c9c9c;
+      --grid: #333333;
+      --series-morning: #e76624;
+      --series-evening: #338ced;
+      --good: #4caf50;
+      --bad: #ef6c6c;
+      --chip: #2a2a2a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Noto Sans JP", sans-serif; background: var(--surface-0);
+         color: var(--text-primary); font-size: 15px; line-height: 1.5; }
+  header { position: sticky; top: 0; z-index: 5; background: var(--surface-1); border-bottom: 1px solid var(--grid);
+           padding: 10px 14px 0; }
+  h1 { font-size: 17px; margin: 0 0 6px; }
+  .sub { color: var(--text-secondary); font-size: 12px; }
+  .tabs { display: flex; gap: 4px; margin-top: 6px; }
+  .tab { flex: 1; border: 0; background: none; padding: 9px 0; font: inherit; font-weight: 700; color: var(--text-secondary);
+         border-bottom: 3px solid transparent; }
+  .tab.on { color: var(--text-primary); border-color: var(--text-primary); }
+  main { padding: 12px; max-width: 720px; margin: 0 auto; }
+  .card { background: var(--surface-1); border-radius: 14px; padding: 14px; margin-bottom: 12px; box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+  .card h2 { font-size: 16px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }
+  .card h3 { font-size: 14px; margin: 14px 0 6px; color: var(--text-secondary); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .tile { background: var(--surface-0); border-radius: 10px; padding: 8px 10px; }
+  .tile .k { font-size: 11px; color: var(--text-secondary); }
+  .tile .v { font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .tile .v small { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+  .days { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 10px; scrollbar-width: none; }
+  .days button { flex: none; border: 0; background: var(--chip); color: var(--text-primary); border-radius: 18px;
+                 padding: 6px 12px; font: inherit; font-size: 13px; }
+  .days button.on { background: var(--text-primary); color: var(--surface-1); font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td, th { padding: 6px 4px; border-bottom: 1px solid var(--grid); text-align: left; vertical-align: top; }
+  th { color: var(--text-secondary); font-weight: 600; font-size: 12px; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .ok { color: var(--good); font-weight: 800; }
+  .ng { color: var(--bad); font-weight: 800; }
+  .muted { color: var(--text-secondary); }
+  .empty { color: var(--text-secondary); font-size: 13px; padding: 4px 0; }
+  .chat { display: flex; flex-direction: column; gap: 6px; }
+  .bubble { max-width: 85%; padding: 7px 10px; border-radius: 12px; font-size: 13px; }
+  .bubble.ai { background: var(--chip); align-self: flex-start; }
+  .bubble.child { background: color-mix(in srgb, var(--series-evening) 18%, var(--surface-1)); align-self: flex-end; }
+  .bubble .t { font-size: 10px; color: var(--text-secondary); }
+  details summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; margin-top: 8px; }
+  svg { display: block; width: 100%; height: auto; overflow: visible; }
+  svg text { fill: var(--text-secondary); font-size: 12px; }
+  .tip { position: fixed; pointer-events: none; background: var(--text-primary); color: var(--surface-1); font-size: 12px;
+         padding: 5px 8px; border-radius: 6px; white-space: nowrap; transform: translate(-50%, -120%); display: none; z-index: 20; }
+  /* パスワード画面 */
+  #lock { max-width: 360px; margin: 18vh auto 0; padding: 20px; }
+  #lock input[type=password] { width: 100%; font-size: 18px; padding: 12px; border-radius: 10px; border: 1px solid var(--grid);
+                               background: var(--surface-1); color: var(--text-primary); }
+  #lock button { width: 100%; margin-top: 12px; font-size: 17px; padding: 12px; border: 0; border-radius: 10px;
+                 background: var(--text-primary); color: var(--surface-1); font-weight: 700; }
+  #lock label { display: block; margin-top: 10px; font-size: 13px; color: var(--text-secondary); }
+  #err { color: var(--bad); font-size: 13px; min-height: 20px; margin-top: 8px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<!-- ① パスワード -->
+<div id="lock" class="card">
+  <h1>やることリスト きろく</h1>
+  <p class="sub">ラズパイで 設定した パスワードを 入力してください。記録は この スマホの 中で とかれます。</p>
+  <input id="pw" type="password" autocomplete="current-password" placeholder="パスワード">
+  <label><input id="remember" type="checkbox"> この スマホで おぼえる</label>
+  <button id="open">ひらく</button>
+  <div id="err"></div>
+</div>
+
+<!-- ② 記録 -->
+<div id="app" class="hidden">
+  <header>
+    <h1>やることリスト きろく</h1>
+    <div class="sub" id="gen"></div>
+    <div class="tabs">
+      <button class="tab on" data-tab="day">1日</button>
+      <button class="tab" data-tab="week">けいこう</button>
+    </div>
+  </header>
+  <main>
+    <section id="tab-day">
+      <div class="days" id="days"></div>
+      <div id="day"></div>
+    </section>
+    <section id="tab-week" class="hidden"></section>
+  </main>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+// ============================================================
+// 1. 暗号を とく(WebCrypto)
+// ============================================================
+const PW_KEY = 'yarukoto_report_pw';
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+
+async function decrypt(enc, password) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: b64(enc.salt), iterations: enc.iter },
+    base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(enc.iv) }, key, b64(enc.data));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+async function openReport(password, remember) {
+  const err = document.getElementById('err');
+  err.textContent = 'よみこみ中…';
+  let enc;
+  try {
+    enc = await (await fetch('data.enc.json?ts=' + Date.now(), { cache: 'no-store' })).json();
+  } catch (e) {
+    err.textContent = '記録が まだ ありません(ラズパイから 送られるのを まってください)';
+    return;
+  }
+  try {
+    DATA = await decrypt(enc, password);
+  } catch (e) {
+    err.textContent = 'パスワードが ちがいます';
+    localStorage.removeItem(PW_KEY);
+    return;
+  }
+  if (remember) { try { localStorage.setItem(PW_KEY, password); } catch (e) { /* 保存できなくても 見られる */ } }
+  document.getElementById('lock').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+  render();
+}
+
+document.getElementById('open').addEventListener('click', () =>
+  openReport(document.getElementById('pw').value, document.getElementById('remember').checked));
+document.getElementById('pw').addEventListener('keydown', e => { if (e.key === 'Enter') document.getElementById('open').click(); });
+// おぼえた パスワードが あれば すぐ ひらく
+try { const saved = localStorage.getItem(PW_KEY); if (saved) openReport(saved, true); } catch (e) { /* なにもしない */ }
+
+// ============================================================
+// 2. 小道具
+// ============================================================
+let DATA = null;
+let selected = null;               // えらんでいる 日
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const toMin = t => t ? (+t.slice(0, 2)) * 60 + (+t.slice(3, 5)) : null;
+const fmtMin = m => `${Math.floor(m / 60)}:${String(Math.round(m % 60)).padStart(2, '0')}`;
+const SNAME = { morning: 'あさ', evening: 'よる' };
+const SCOLOR = { morning: 'var(--series-morning)', evening: 'var(--series-evening)' };
+const tip = document.getElementById('tip');
+function showTip(ev, html) { tip.innerHTML = html; tip.style.display = 'block'; tip.style.left = ev.clientX + 'px'; tip.style.top = ev.clientY + 'px'; }
+function hideTip() { tip.style.display = 'none'; }
+document.addEventListener('scroll', hideTip, true);
+
+// タブ
+document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === b));
+  document.getElementById('tab-day').classList.toggle('hidden', b.dataset.tab !== 'day');
+  document.getElementById('tab-week').classList.toggle('hidden', b.dataset.tab !== 'week');
+  hideTip();
+}));
+
+function render() {
+  document.getElementById('gen').textContent = '更新:' + DATA.generated;
+  const days = DATA.days;
+  const box = document.getElementById('days');
+  if (!days.length) {
+    document.getElementById('day').innerHTML = '<div class="card empty">まだ 記録が ありません</div>';
+    return;
+  }
+  selected = selected || days[0].date;
+  box.innerHTML = days.map(d => `<button data-d="${d.date}" class="${d.date === selected ? 'on' : ''}">${+d.date.slice(5, 7)}/${+d.date.slice(8)}(${d.weekday})</button>`).join('');
+  box.querySelectorAll('button').forEach(b => b.addEventListener('click', () => { selected = b.dataset.d; render(); }));
+  renderDay(days.find(d => d.date === selected));
+  renderWeek(days);
+}
+
+// ============================================================
+// 3. 1日の きろく
+// ============================================================
+function renderDay(day) {
+  document.getElementById('day').innerHTML = ['morning', 'evening'].map(s => sessionCard(s, day[s])).join('');
+}
+
+function sessionCard(s, x) {
+  x = x && Object.assign({ numbertouch: [] }, x);          // むかしの 記録には numbertouch が ない
+  if (!x || (!x.start && !x.tasks.length && !x.quiz.length && !x.shiritori.length && !x.numbertouch.length && !x.chat.length)) {
+    return `<div class="card"><h2><span class="dot" style="background:${SCOLOR[s]}"></span>${SNAME[s]}</h2><div class="empty">記録なし</div></div>`;
+  }
+  const real = x.quiz.filter(q => !q.practice);
+  const first = real.filter(q => q.first_try).length;
+  const dur = x.start && x.all_done ? toMin(x.all_done) - toMin(x.start) : null;
+  const answers = x.shiritori.filter(t => t.kind === 'answer');
+  const okAns = answers.filter(t => t.status === 'ok');
+  let html = `<div class="card"><h2><span class="dot" style="background:${SCOLOR[s]}"></span>${SNAME[s]}</h2>
+    <div class="tiles">
+      <div class="tile"><div class="k">ぜんぶ おわった</div><div class="v">${x.all_done || '—'}</div></div>
+      <div class="tile"><div class="k">かかった時間</div><div class="v">${dur !== null && dur >= 0 ? dur + '<small>分</small>' : '—'}</div></div>
+      <div class="tile"><div class="k">もんだい 1回めで せいかい</div><div class="v">${real.length ? first + '<small>/' + real.length + '</small>' : '—'}</div></div>
+    </div>`;
+
+  // タスクの 時刻(はじまり → 各タスク)
+  html += `<h3>タスク(さいごに 押した 時刻)</h3>`;
+  if (x.tasks.length) html += taskTimeline(x, s);
+  else html += `<div class="empty">タスクの 記録なし</div>`;
+
+  // もんだい
+  html += `<h3>もんだい</h3>`;
+  if (x.quiz.length) {
+    html += `<table><tr><th></th><th>しゅるい / もんだい</th><th>こたえ</th><th class="num">秒</th></tr>` +
+      x.quiz.map(q => `<tr><td class="${q.first_try ? 'ok' : 'ng'}">${q.first_try ? '○' : '×'}</td>
+        <td><b>${esc(q.name)}</b>${q.practice ? ' <span class="muted">(れんしゅう)</span>' : ''}<br><span class="muted">${esc(q.q)}</span></td>
+        <td>${esc(q.answer)}${q.wrong.length ? `<br><span class="ng">まちがい:${q.wrong.map(esc).join('、')}</span>` : ''}</td>
+        <td class="num">${q.secs ?? '—'}</td></tr>`).join('') + `</table>`;
+  } else html += `<div class="empty">もんだいの 記録なし</div>`;
+
+  // すうじタッチ
+  if (x.numbertouch.length) {
+    html += `<h3>すうじタッチ</h3><table><tr><th>時刻</th><th class="num">秒</th><th class="num">まちがい</th><th class="num">ヒント</th><th></th></tr>` +
+      x.numbertouch.map(n => `<tr><td class="muted">${n.t}</td><td class="num">${n.secs}</td><td class="num">${n.misses}</td>
+        <td class="num">${n.hints}</td><td>${n.best ? '<span class="ok">じこベスト</span>' : ''}${n.max !== 25 ? ` <span class="muted">(1〜${n.max})</span>` : ''}</td></tr>`).join('') + `</table>`;
+  }
+
+  // しりとり(した日だけ)
+  if (x.shiritori.length) html += `<h3>しりとり</h3>`;
+  if (x.shiritori.length) {
+    const secs = okAns.map(t => t.secs).filter(v => v != null);
+    const avg = secs.length ? (secs.reduce((a, b) => a + b, 0) / secs.length).toFixed(1) : '—';
+    const hints = x.shiritori.filter(t => t.kind === 'hint' && t.level < 3).length;
+    html += `<div class="tiles">
+      <div class="tile"><div class="k">こたえられた</div><div class="v">${okAns.length}<small>こ</small></div></div>
+      <div class="tile"><div class="k">こたえるまで(へいきん)</div><div class="v">${avg}<small>秒</small></div></div>
+      <div class="tile"><div class="k">ヒント</div><div class="v">${hints}<small>回</small></div></div></div>`;
+    html += `<table style="margin-top:8px"><tr><th>時刻</th><th>できごと</th><th class="num">秒</th></tr>` +
+      x.shiritori.map(t => `<tr><td class="muted">${t.t.slice(0, 5)}</td><td>${shiritoriText(t)}</td><td class="num">${t.secs ?? ''}</td></tr>`).join('') +
+      `</table>`;
+  }
+
+  // こなつとの 会話
+  if (x.chat.length) {
+    html += `<details><summary>こなつとの おはなし(${x.chat.filter(c => c.who === 'child').length}回 はなした)</summary><div class="chat" style="margin-top:8px">` +
+      x.chat.map(c => `<div class="bubble ${c.who}"><div class="t">${c.t} ${c.who === 'ai' ? 'こなつ' : 'こども'}</div>${esc(c.text)}</div>`).join('') +
+      `</div></details>`;
+  } else html += `<h3>こなつとの おはなし</h3><div class="empty">おはなしは しなかった</div>`;
+  return html + `</div>`;
+}
+
+function shiritoriText(t) {
+  if (t.kind === 'start') return `こなつ:<b>${esc(t.word)}</b>(「${esc(t.char)}」)で スタート`;
+  if (t.kind === 'hint') return t.level >= 3
+    ? `<span class="muted">こたえを おしえた:${esc(t.hint_word || '')} → つぎ ${esc(t.next_word || '')}</span>`
+    : `<span class="muted">ヒント${t.level}(「${esc(t.char)}」)</span>`;
+  if (t.status === 'ok') return `<span class="ok">○</span> 「${esc(t.char)}」→ <b>${esc(t.answer)}</b> <span class="muted">→ こなつ ${esc(t.next_word || '')}</span>`;
+  if (t.status === 'wrong') return `<span class="ng">×</span> 「${esc(t.char)}」→ ${esc(t.heard)}`;
+  return `<span class="muted">「${esc(t.char)}」→ きこえなかった</span>`;
+}
+
+// タスクの 時刻を 横の 線に ならべる(はじまり〜さいご)
+function taskTimeline(x, s) {
+  const pts = x.tasks.filter(t => t.time).map(t => ({ label: t.label, m: toMin(t.time) + (+t.time.slice(6, 8) || 0) / 60, time: t.time.slice(0, 5) }));
+  const start = toMin(x.start);
+  const all = pts.map(p => p.m).concat(start !== null ? [start] : []);
+  if (!pts.length) return `<div class="empty">できた タスクなし</div>` + todoList(x);
+  const lo = Math.min(...all), hi = Math.max(...all, lo + 10);
+  const W = 400, H = 34 + pts.length * 26, L = 62, R = 44;
+  const xs = m => L + (m - lo) / (hi - lo) * (W - L - R);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="タスクを おわらせた 時刻">`;
+  // 目もり(10分ごと)
+  for (let m = Math.ceil(lo / 10) * 10; m <= hi; m += 10) {
+    svg += `<line x1="${xs(m)}" x2="${xs(m)}" y1="4" y2="${H - 18}" stroke="var(--grid)" stroke-width="1"/>
+      <text x="${xs(m)}" y="${H - 4}" text-anchor="middle">${fmtMin(m)}</text>`;
+  }
+  if (start !== null) svg += `<line x1="${xs(start)}" x2="${xs(start)}" y1="4" y2="${H - 18}" stroke="var(--text-secondary)" stroke-width="2" stroke-dasharray="3 3"/>`;
+  pts.sort((a, b) => a.m - b.m).forEach((p, i) => {
+    const y = 18 + i * 26;
+    const cx = xs(p.m);
+    svg += `<text x="4" y="${y + 4}" style="fill:var(--text-primary)">${esc(p.label)}</text>
+      ${start !== null ? `<line x1="${xs(start)}" x2="${cx}" y1="${y}" y2="${y}" stroke="var(--grid)" stroke-width="2"/>` : ''}
+      <circle cx="${cx}" cy="${y}" r="6" fill="${SCOLOR[s]}" stroke="var(--surface-1)" stroke-width="2" class="tp"
+        data-tip="${esc(p.label)} ${p.time}"/>
+      <text x="${cx + 10}" y="${y + 4}">${p.time}</text>`;
+  });
+  svg += `</svg>`;
+  return svg + `<div class="muted" style="font-size:11px">点線=はじまり(${x.start || '—'})</div>` + todoList(x);
+}
+function todoList(x) {
+  const not = x.tasks.filter(t => !t.time);
+  return not.length ? `<div class="ng" style="font-size:13px">できなかった:${not.map(t => esc(t.label)).join('、')}</div>` : '';
+}
+
+// ============================================================
+// 4. けいこう(さいきんの 変化)
+// ============================================================
+function renderWeek(days) {
+  const recent = days.slice(0, 14).reverse();            // 古い → 新しい
+  let html = '';
+  for (const s of ['morning', 'evening']) {
+    html += `<div class="card"><h2><span class="dot" style="background:${SCOLOR[s]}"></span>${SNAME[s]}:ぜんぶ おわった 時刻(14日)</h2>${lineChart(recent, s)}</div>`;
+  }
+  html += `<div class="card"><h2>もんだいの しゅるい別(30日・1回めで せいかい)</h2>
+    <div class="sub">すくない じゅん。まちがいが 多い しゅるいほど アプリで 出やすく なっています</div>${quizBars(days)}</div>`;
+  html += `<div class="card"><h2>すうじタッチ(30日)</h2>
+    <div class="sub">その回で いちばん はやかった 秒と、まちがい・ヒントの 合計</div>${numberTouchSummary(days)}</div>`;
+  if (days.some(d => ['morning', 'evening'].some(s => d[s] && d[s].shiritori && d[s].shiritori.length)))
+    html += `<div class="card"><h2>しりとり(30日)</h2>${shiritoriSummary(days)}</div>`;
+  const box = document.getElementById('tab-week');
+  box.innerHTML = html;
+  // ホバー / タップで くわしく
+  box.querySelectorAll('[data-tip]').forEach(el => {
+    el.addEventListener('pointerenter', e => showTip(e, el.dataset.tip));
+    el.addEventListener('pointerdown', e => showTip(e, el.dataset.tip));
+    el.addEventListener('pointerleave', hideTip);
+  });
+  document.querySelectorAll('#day [data-tip]').forEach(el => {
+    el.addEventListener('pointerdown', e => showTip(e, el.dataset.tip));
+    el.addEventListener('pointerenter', e => showTip(e, el.dataset.tip));
+    el.addEventListener('pointerleave', hideTip);
+  });
+}
+
+function lineChart(recent, s) {
+  const pts = recent.map((d, i) => ({ i, d, m: toMin(d[s] && d[s].all_done) })).filter(p => p.m !== null);
+  if (!pts.length) return `<div class="empty">まだ 記録が ありません</div>`;
+  const W = 400, H = 190, L = 42, R = 10, T = 12, B = 26;
+  const ms = pts.map(p => p.m);
+  let lo = Math.floor((Math.min(...ms) - 5) / 15) * 15, hi = Math.ceil((Math.max(...ms) + 5) / 15) * 15;
+  if (hi - lo < 30) hi = lo + 30;
+  const n = recent.length;
+  const xs = i => L + (n === 1 ? (W - L - R) / 2 : i / (n - 1) * (W - L - R));
+  const ys = m => T + (m - lo) / (hi - lo) * (H - T - B);          // 上ほど はやい 時刻
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${SNAME[s]}の ぜんぶ おわった 時刻">`;
+  const step = hi - lo > 90 ? 30 : 15;
+  for (let m = lo; m <= hi; m += step) {
+    svg += `<line x1="${L}" x2="${W - R}" y1="${ys(m)}" y2="${ys(m)}" stroke="var(--grid)" stroke-width="1"/>
+      <text x="${L - 6}" y="${ys(m) + 4}" text-anchor="end">${fmtMin(m)}</text>`;
+  }
+  recent.forEach((d, i) => {
+    if (i % 2 === (n - 1) % 2) svg += `<text x="${xs(i)}" y="${H - 6}" text-anchor="middle">${+d.date.slice(8)}</text>`;
+  });
+  // 線(とぎれた 日は つなげない)
+  let path = '', prev = null;
+  pts.forEach(p => { path += (prev !== null && p.i === prev + 1 ? 'L' : 'M') + xs(p.i) + ' ' + ys(p.m) + ' '; prev = p.i; });
+  svg += `<path d="${path}" fill="none" stroke="${SCOLOR[s]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+  pts.forEach(p => {
+    svg += `<circle cx="${xs(p.i)}" cy="${ys(p.m)}" r="4.5" fill="${SCOLOR[s]}" stroke="var(--surface-1)" stroke-width="2"/>
+      <rect x="${xs(p.i) - 16}" y="${T}" width="32" height="${H - T - B}" fill="transparent"
+        data-tip="${+p.d.date.slice(5, 7)}/${+p.d.date.slice(8)}(${p.d.weekday}) ${fmtMin(p.m)}"/>`;
+  });
+  return svg + `</svg><div class="muted" style="font-size:11px">上ほど はやく おわった 日。点を タップすると くわしく 出ます</div>`;
+}
+
+function quizBars(days) {
+  const st = {};
+  days.forEach(d => ['morning', 'evening'].forEach(s => (d[s] ? d[s].quiz : []).forEach(q => {
+    const k = q.type;
+    st[k] = st[k] || { name: q.name, n: 0, ok: 0 };
+    st[k].n++;
+    if (q.first_try) st[k].ok++;
+  })));
+  const rows = Object.values(st).sort((a, b) => a.ok / a.n - b.ok / b.n);
+  if (!rows.length) return `<div class="empty">まだ 記録が ありません</div>`;
+  const W = 400, row = 28, L = 86, R = 92, H = rows.length * row + 4;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="もんだいの しゅるい別 せいかい率">`;
+  rows.forEach((r, i) => {
+    const y = 4 + i * row, rate = r.ok / r.n, w = Math.max(2, rate * (W - L - R));
+    svg += `<text x="${L - 8}" y="${y + 15}" text-anchor="end" style="fill:var(--text-primary)">${esc(r.name)}</text>
+      <rect x="${L}" y="${y + 4}" width="${W - L - R}" height="16" rx="4" fill="var(--grid)" opacity=".5"/>
+      <rect x="${L}" y="${y + 4}" width="${w}" height="16" rx="4" fill="var(--series-evening)" data-tip="${esc(r.name)}:${r.ok}/${r.n}もん せいかい"/>
+      <text x="${W - R + 8}" y="${y + 16}">${Math.round(rate * 100)}%(${r.ok}/${r.n})</text>`;
+  });
+  return svg + `</svg>`;
+}
+
+function numberTouchSummary(days) {
+  const rows = [];
+  days.slice(0, 30).forEach(d => ['morning', 'evening'].forEach(s => {
+    const t = (d[s] && d[s].numbertouch) || [];
+    if (t.length) rows.push({ d, s, plays: t.length, fast: Math.min(...t.map(x => x.secs)),
+      misses: t.reduce((a, x) => a + (x.misses || 0), 0), hints: t.reduce((a, x) => a + (x.hints || 0), 0) });
+  }));
+  if (!rows.length) return `<div class="empty">まだ 記録が ありません</div>`;
+  return `<table><tr><th>日</th><th class="num">回</th><th class="num">いちばん はやい秒</th><th class="num">まちがい</th><th class="num">ヒント</th></tr>` +
+    rows.map(r => `<tr><td>${+r.d.date.slice(5, 7)}/${+r.d.date.slice(8)} ${SNAME[r.s]}</td><td class="num">${r.plays}</td>
+      <td class="num">${r.fast}</td><td class="num">${r.misses}</td><td class="num">${r.hints}</td></tr>`).join('') + `</table>`;
+}
+
+function shiritoriSummary(days) {
+  const rows = [];
+  days.forEach(d => ['morning', 'evening'].forEach(s => {
+    const t = d[s] ? d[s].shiritori : [];
+    const ok = t.filter(x => x.kind === 'answer' && x.status === 'ok');
+    if (t.length) {
+      const secs = ok.map(x => x.secs).filter(v => v != null);
+      rows.push({ d, s, ok: ok.length, hint: t.filter(x => x.kind === 'hint' && x.level < 3).length,
+                  avg: secs.length ? (secs.reduce((a, b) => a + b, 0) / secs.length).toFixed(1) : '—',
+                  words: ok.map(x => x.answer) });
+    }
+  }));
+  if (!rows.length) return `<div class="empty">まだ 記録が ありません</div>`;
+  return `<table><tr><th>日</th><th class="num">こたえ</th><th class="num">へいきん秒</th><th class="num">ヒント</th><th>こたえた ことば</th></tr>` +
+    rows.map(r => `<tr><td>${+r.d.date.slice(5, 7)}/${+r.d.date.slice(8)} ${SNAME[r.s]}</td><td class="num">${r.ok}</td>
+      <td class="num">${r.avg}</td><td class="num">${r.hint}</td><td class="muted">${r.words.map(esc).join('、')}</td></tr>`).join('') + `</table>`;
+}
+</script>
+</body>
+</html>
